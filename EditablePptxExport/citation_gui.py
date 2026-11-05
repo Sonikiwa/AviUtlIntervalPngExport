@@ -12,7 +12,8 @@ import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 from citations import CitationError, resolve, pack, unpack, has_commands, load_entries, validate_entries
 from gui import create_root, cleanup_snapshot
-from citation_state import state_path, load_state, recover, update_state, save_state
+from citation_state import state_path, load_state, recover, recover_widths, update_state, save_state
+from citation_wrap import validate_width, wrap_footnotes
 
 @dataclass
 class Row:
@@ -57,12 +58,14 @@ def read_snapshot(path):
         raise CitationError("同じオブジェクトに複数のテキストフィルタがある構成には対応していません。")
     return Snapshot(tuple(values[:4]), values[4], rows)
 
-def make_updates(snapshot, templates, entries, restore=False):
+def make_updates(snapshot, templates, entries, restore=False, widths=None, styles=None):
     rows = [(row.index, row.start, row.layer, templates[row.index]) for row in snapshot.rows]
     if restore:
         rendered, numbers, catalog = {row[0]: row[3] for row in rows}, {}, {}
     else:
         rendered, numbers, catalog, _ = resolve(rows, entries)
+        if widths:
+            rendered = wrap_footnotes(rendered, templates, widths, styles or {})
     updates = []
     for row in snapshot.rows:
         template = templates[row.index]
@@ -139,7 +142,22 @@ def main(args):
     metadata_path = state_path(args.references)
     state = load_state(metadata_path)
     rows = [(row.index, row.start, row.layer, row.text) for row in snapshot.rows]
-    templates, entries, direct_edits = recover(rows, state, snapshot.scene)
+    reference_entries = load_entries(args.references) if args.references.is_file() else None
+    from citation_recovery import supplement_state
+    catalog = {**state['scenes'].get(str(snapshot.scene), {}).get('entries', {}), **(reference_entries or {})}
+    state = supplement_state(rows, state, snapshot.scene, args.references, catalog)
+    templates, entries, direct_edits = recover(rows, state, snapshot.scene, reference_entries)
+    widths = recover_widths(rows, state, snapshot.scene, templates)
+    from exo_to_pptx import read_project, decode_text
+    project = read_project(args.source)
+    styles = {}
+    for row in snapshot.rows:
+        matches = [(f, draw) for obj in project.objects
+                   if (obj.start-1, obj.end-1, obj.layer-1) == (row.start, row.end, row.layer)
+                   for f in obj.filters if f.get('_name') == 'テキスト' and
+                   decode_text(f.get('text', '')).replace('\r\n','\n') == row.text.replace('\r\n','\n')
+                   for draw in obj.filters if draw.get('_name') == '標準描画']
+        if len(matches) == 1: styles[row.index] = matches[0]
     if args.references.is_file():
         entries.update(load_entries(args.references))
     root = create_root()
@@ -166,19 +184,35 @@ def main(args):
     preview = tk.Text(texts, wrap='word', height=7, state='disabled', background='#f1f1f1')
     preview.grid(row=2, column=1, sticky='ew', pady=(8,0))
     current = [None]
+    maximum = tk.StringVar(value='0')
+    wrapping = ttk.Frame(texts)
+    wrapping.grid(row=3, column=1, sticky='ew', pady=(8,0))
+    ttk.Label(wrapping, text='脚注の最大幅（画面上のpx、0＝自動改行なし）').pack(side='left')
+    ttk.Entry(wrapping, textvariable=maximum, width=9).pack(side='left', padx=8)
     def commit():
         if current[0] is not None:
+            widths[current[0]] = validate_width(maximum.get())
             text = editor.get('1.0', 'end-1c')
             old = templates[current[0]]
             # Tk may normalize Windows line endings; preserve untouched originals.
             if text.replace('\r\n', '\n') != old.replace('\r\n', '\n'):
                 templates[current[0]] = text
+    def recover_templates():
+        commit()
+        recovered, _, _ = recover(
+            [(row.index, row.start, row.layer, templates[row.index]) for row in snapshot.rows],
+            state, snapshot.scene, entries)
+        templates.update(recovered)
     def show_preview(text):
         preview.configure(state='normal'); preview.delete('1.0', 'end'); preview.insert('1.0', text); preview.configure(state='disabled')
     def select(_=None):
         selection = tree.selection()
         if not selection: return
-        commit(); current[0] = int(selection[0])
+        try: commit()
+        except ValueError as exc:
+            messagebox.showerror('脚注の最大幅', str(exc)); return
+        current[0] = int(selection[0])
+        maximum.set(str(widths.get(current[0], 0)))
         editor.delete('1.0', 'end'); editor.insert('1.0', templates[current[0]])
         show_preview('番号をプレビューすると、更新後の文章を表示します。')
     for row in sorted(snapshot.rows, key=lambda row: (row.start, row.layer, row.index)):
@@ -223,9 +257,8 @@ def main(args):
             count = import_entries(chosen, entries)
             path.set(str(chosen)); refresh_refs()
             key.set(''); info.delete('1.0', 'end')
-            commit()
-            rendered, numbers, _, _ = resolve(
-                [(row.index, row.start, row.layer, templates[row.index]) for row in snapshot.rows], entries)
+            recover_templates()
+            _, rendered, numbers = prepare()
             if current[0] is not None: show_preview(rendered[current[0]])
             status.set(f'文献を{count}件読み込みました。同じキーの書誌情報を更新しました。「引用番号をAviUtlに反映」で本文・脚注・文献一覧へ反映します。')
         except (ValueError, OSError) as exc: messagebox.showerror('文献データ', str(exc))
@@ -245,13 +278,12 @@ def main(args):
         ttk.Button(files,text=label,command=command).pack(side='left',padx=(0,8))
     refresh_refs()
     def prepare(restore=False):
-        commit()
-        return make_updates(snapshot, templates, entries, restore)
+        recover_templates()
+        return make_updates(snapshot, templates, entries, restore, widths, styles)
     def preview_numbers():
         try:
-            commit()
-            rendered, numbers, _, _ = resolve(
-                [(row.index, row.start, row.layer, templates[row.index]) for row in snapshot.rows], entries)
+            recover_templates()
+            _, rendered, numbers = prepare()
             if current[0] is not None: show_preview(rendered[current[0]])
             status.set(' / '.join(f'[{number}] {ident}' for ident, number in numbers.items()) or '引用がありません。')
         except (ValueError, OSError) as exc: messagebox.showerror('引用番号',str(exc))
@@ -262,7 +294,7 @@ def main(args):
             if not restore: save_entries(path.get(), entries)
             next_state = update_state(state, snapshot.scene,
                 [(row.index, row.start, row.layer, row.text) for row in snapshot.rows],
-                templates, rendered, entries)
+                templates, rendered, entries, widths)
             # Save recovery data first; rollback it if AviUtl rejects the snapshot.
             previous_state = load_state(metadata_path)
             save_state(metadata_path, next_state)
@@ -279,14 +311,15 @@ def main(args):
     metadata_controls = ttk.Frame(box); metadata_controls.pack(fill='x', pady=(4,8))
     ttk.Label(metadata_controls, textvariable=metadata_label, wraplength=730).pack(side='left', fill='x', expand=True)
     def choose_metadata():
-        nonlocal metadata_path, state, entries, templates
+        nonlocal metadata_path, state, entries, templates, widths
         chosen = filedialog.askopenfilename(filetypes=[('引用管理データ', '*.citations.json')])
         if not chosen: return
         try:
             loaded = load_state(chosen)
-            recovered, embedded, warnings = recover(rows, loaded, snapshot.scene)
+            recovered, embedded, warnings = recover(rows, loaded, snapshot.scene, entries)
             commit()
             templates.update(recovered); entries.update(embedded)
+            widths = recover_widths(rows, loaded, snapshot.scene, templates)
             state = loaded; metadata_path = Path(chosen)
             metadata_label.set('引用キーの保存先: ' + str(metadata_path))
             refresh_refs()

@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import re
 import sys
+from text_controls import Style, paragraphs, measure_runs, TextControlError
 
 class ConversionError(Exception):
     pass
@@ -205,10 +206,10 @@ def apply_spatial_effects(item, effects, obj, report):
             h, v = checkbox(effect, '左右反転'), checkbox(effect, '上下反転')
             if h:
                 flip_h = not flip_h
-                dx = -dx
             if v:
                 flip_v = not flip_v
-                dy = -dy
+            # ExEdit flips pixels inside the current buffer, preserving its
+            # center relative to the draw origin, including prior crop offsets.
             for key in ('輝度反転', '色相反転', '透明度反転'):
                 if checkbox(effect, key):
                     report.warn(obj, f'反転の「{key}」は未対応です。近似変換では省略します。')
@@ -268,8 +269,11 @@ def prepare(obj, project, report, asset_dir=None, source_base=None):
         else:
             if line < size / 2:
                 raise ConversionError("枠線のみの四角形は未対応です。塗りつぶし四角形を使用してください。")
-            width = size * (1 - max(aspect, 0) / 100)
-            height = size * (1 + min(aspect, 0) / 100)
+            # ExEdit creates integer-sized source buffers before draw scaling.
+            width = int(size * (1 - max(aspect, 0) / 100))
+            height = int(size * (1 + min(aspect, 0) / 100))
+            if width < 1 or height < 1:
+                raise ConversionError("図形の幅・高さは1ピクセル以上必要です。")
         for key in src:
             if key not in {"_name", "サイズ", "縦横比", "ライン幅", "type", "color", "name"}:
                 report.warn(obj, f"図形の項目 {key} は未対応です。")
@@ -299,8 +303,6 @@ def prepare(obj, project, report, asset_dir=None, source_base=None):
         if number(src, key) != 0:
             raise ConversionError(f"テキストの {key} は未対応です。")
     text = decode_text(src.get("text", ""))
-    if re.search(r"<[^>]*>", text) or "\t" in text:
-        raise ConversionError("テキスト制御タグ・タブは未対応です。")
     if number(src, "type") != 0:
         report.warn(obj, "影付き・縁取り文字は近似変換で通常の文字に置き換えます。")
     for key in ("autoadjust", "monospace"):
@@ -320,17 +322,25 @@ def prepare(obj, project, report, asset_dir=None, source_base=None):
         raise ConversionError("文字サイズは1～2000に対応しています。")
     font = src.get("font", "MS UI Gothic")
     bold, italic = bool(number(src, "B")), bool(number(src, "I"))
-    lines = text.split("\n")
-    widths, line_height, actual_font = measure_text(tuple(lines), font, round(size), bold, italic)
-    if actual_font.casefold() != font.casefold():
-        report.warn(obj, f"フォント「{font}」を計測できず「{actual_font}」で代用しました。表示が異なります。")
     spacing_x, spacing_y = number(src, "spacing_x"), number(src, "spacing_y")
-    width = max((w + max(0, len(line)-1)*spacing_x for w, line in zip(widths, lines)), default=1)
-    line_step = line_height + spacing_y
-    if line_step <= 0 or width < 0:
+    try:
+        styled = paragraphs(text, Style(font, size, bold, italic, color(src.get("color", "ffffff"))))
+    except TextControlError as exc:
+        raise ConversionError(str(exc)) from exc
+    measured = [measure_runs(line, measure_text, spacing_x) for line in styled]
+    for _, _, substitutions in measured:
+        for requested, actual in sorted(substitutions):
+            report.warn(obj, f"フォント「{requested}」を計測できず「{actual}」で代用しました。表示が異なります。")
+    if re.search(r'<#[^>]*,', text):
+        report.warn(obj, "制御文字で指定した影・縁取りの色は通常の文字に近似します。")
+    width = max(w for w, _, _ in measured)
+    steps = [h + spacing_y for _, h, _ in measured]
+    if min(steps) <= 0 or width < 0:
         raise ConversionError("負の文字幅・行送りには対応していません。")
-    height = line_height + max(0, len(lines)-1)*line_step
+    height = sum(steps[:-1]) + measured[-1][1]
+    line_step = steps[0]
     item.update(kind="text", text=text, font=font, bold=bold, italic=italic, size=size*scale,
+                paragraphs=styled, line_steps=[step*scale for step in steps], text_scale=scale,
                 spacing_x=spacing_x*scale, line_step=line_step*scale,
                 color=color(src.get("color", "ffffff")), width=max(1, width)*scale,
                 height=max(1, height)*scale, anchor_x=(align % 3)/2, anchor_y=(align // 3)/2,
@@ -468,28 +478,29 @@ def build_presentation(project, items, report, slide_width, background):
                 tf.auto_size = MSO_AUTO_SIZE.NONE
                 tf.vertical_anchor = MSO_ANCHOR.TOP
                 tf.margin_left = tf.margin_right = tf.margin_top = tf.margin_bottom = 0
-                for i, line in enumerate(item["text"].split("\n")):
+                for i, line in enumerate(item["paragraphs"]):
                     p = tf.paragraphs[0] if i == 0 else tf.add_paragraph()
                     p.alignment = (PP_ALIGN.LEFT, PP_ALIGN.CENTER, PP_ALIGN.RIGHT)[item["align"]]
                     p.space_before = p.space_after = Pt(0)
-                    p.line_spacing = Pt(pt(item["line_step"]))
-                    run = p.add_run()
-                    run.text = line
-                    run.font.name = item["font"]
-                    run.font.size = Pt(pt(item["size"]))
-                    run.font.bold, run.font.italic = item["bold"], item["italic"]
-                    run.font.color.rgb = RGBColor.from_string(item["color"])
-                    rpr = run._r.get_or_add_rPr()
-                    rpr.set("lang", "ja-JP")
-                    rpr.set("spc", str(round(pt(item["spacing_x"])*100)))
-                    rpr.set("kern", "400000")
-                    ea = OxmlElement("a:ea")
-                    ea.set("typeface", item["font"])
-                    rpr.append(ea)
-                    if item["opacity"] != 1:
-                        alpha = OxmlElement("a:alpha")
-                        alpha.set("val", str(round(item["opacity"]*100000)))
-                        rpr.find("{http://schemas.openxmlformats.org/drawingml/2006/main}solidFill")[0].append(alpha)
+                    p.line_spacing = Pt(pt(item["line_steps"][i]))
+                    for value, style in line:
+                        run = p.add_run()
+                        run.text = value
+                        run.font.name = style.font
+                        run.font.size = Pt(pt(style.size*item["text_scale"]))
+                        run.font.bold, run.font.italic = style.bold, style.italic
+                        run.font.color.rgb = RGBColor.from_string(style.color)
+                        rpr = run._r.get_or_add_rPr()
+                        rpr.set("lang", "ja-JP")
+                        rpr.set("spc", str(round(pt(item["spacing_x"])*100)))
+                        rpr.set("kern", "400000")
+                        ea = OxmlElement("a:ea")
+                        ea.set("typeface", style.font)
+                        rpr.append(ea)
+                        if item["opacity"] != 1:
+                            alpha = OxmlElement("a:alpha")
+                            alpha.set("val", str(round(item["opacity"]*100000)))
+                            rpr.find("{http://schemas.openxmlformats.org/drawingml/2006/main}solidFill")[0].append(alpha)
             shape.name = f"EXO {item['id']} / Layer {item['layer']} / {item['kind']}"
             shape.rotation = item["rotation"]
             entry["objects"].append({"id": item["id"], "kind": item["kind"],
@@ -507,18 +518,26 @@ def resolve_project_citations(project, references=None, source_base=None, defaul
     fields = [(obj, f) for obj in project.objects for f in obj.filters if f.get('_name') == 'テキスト']
     rows = [(index, obj.start, obj.layer, decode_text(f.get('text', ''))) for index, (obj, f) in enumerate(fields)]
     try:
-        from citation_state import state_path, load_state, recover
+        from citation_state import state_path, load_state, recover, recover_widths
+        from citation_wrap import wrap_footnotes
         candidate = Path(default_references) if default_references else (Path(source_base) if source_base else project.path.parent) / 'references.json'
         metadata = Path(citation_state) if citation_state else state_path(references or candidate)
-        templates, embedded, warnings = recover(rows, load_state(metadata), citation_scene)
+        entries = load_entries(references) if references else None
+        defaults = load_entries(candidate) if candidate.is_file() and not references else None
+        state = load_state(metadata)
+        recovery_entries = entries if entries is not None else {
+            **(defaults or {}), **state['scenes'].get(str(citation_scene), {}).get('entries', {})}
+        templates, embedded, warnings = recover(rows, state, citation_scene, recovery_entries)
+        widths = recover_widths(rows, state, citation_scene, templates)
         rows = [(identity, start, layer, templates[identity]) for identity, start, layer, text in rows]
         if not any(has_commands(text) for _, _, _, text in rows): return {}
         if warnings:
             raise CitationError('直接編集された引用文章があります。引用管理画面でキーを確認してください。')
-        entries = load_entries(references) if references else None
-        defaults = load_entries(candidate) if candidate.is_file() and not references else None
         defaults = {**(defaults or {}), **embedded}
         rendered, numbers, _, _ = resolve(rows, entries, defaults)
+        styles = {index: (f, next((draw for draw in obj.filters if draw.get('_name') == '標準描画'), {}))
+                  for index, (obj, f) in enumerate(fields)}
+        rendered = wrap_footnotes(rendered, templates, widths, styles)
         for index, (obj, f) in enumerate(fields):
             f['text'] = (rendered[index] + '\0').encode('utf-16-le').hex()
         return numbers

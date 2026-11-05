@@ -7,3 +7,4 @@ plugin/build/
 .verification/
 output/
 results/
+*.auf

@@ -221,10 +221,51 @@ class ConversionTests(unittest.TestCase):
         self.assertIn('a:alpha val="50000"', xml)
 
     def test_control_tags_rejected(self):
-        self.write(text_object("<#ff0000>赤"))
+        self.write(text_object("<p+10,+10>座標変更"))
         with self.assertRaises(ConversionError):
             convert(self.src, self.out)
         self.assertFalse(self.out.exists())
+
+    def test_inline_controls_are_editable_runs_and_reset_independently(self):
+        self.write(text_object('普通<s,,B>太字<#ff0000>赤<s>普通の赤<#>白\n<s24,Arial,BI>小文字<s>通常'))
+        convert(self.src, self.out, frames=[1])
+        shape = Presentation(self.out).slides[0].shapes[0]
+        self.assertEqual(shape.text, '普通太字赤普通の赤白\n小文字通常')
+        runs = shape.text_frame.paragraphs[0].runs
+        self.assertEqual([r.font.bold for r in runs], [False,True,True,False,False])
+        self.assertEqual([str(r.font.color.rgb) for r in runs], ['FFFFFF','FFFFFF','FF0000','FF0000','FFFFFF'])
+        small, normal = shape.text_frame.paragraphs[1].runs
+        self.assertEqual(small.font.name, 'Arial')
+        self.assertTrue(small.font.bold and small.font.italic)
+        self.assertAlmostEqual(small.font.size * 2, normal.font.size, delta=127)
+        self.assertEqual(normal.font.name, 'MS Gothic')
+
+    def test_inline_font_substitution_and_invalid_controls_fail_safely(self):
+        for text in ('<s,,U>装飾', '<s0>サイズ', '<#xyz>色', '<w1>時間', '<?mes("x")?>',
+                     '<s24,Nonexistent_Font_123456>字体'):
+            with self.subTest(text=text):
+                self.write(text_object(text))
+                with self.assertRaises(ConversionError):
+                    convert(self.src, self.out, frames=[1])
+                self.assertFalse(self.out.exists())
+
+    def test_inline_style_continues_across_newline(self):
+        self.write(text_object('<s,,BI>A\nB<s>C'))
+        convert(self.src, self.out, frames=[1])
+        paragraphs = Presentation(self.out).slides[0].shapes[0].text_frame.paragraphs
+        self.assertTrue(paragraphs[1].runs[0].font.bold)
+        self.assertTrue(paragraphs[1].runs[0].font.italic)
+        self.assertFalse(paragraphs[1].runs[1].font.bold)
+
+    def test_omitted_font_parameters_use_object_defaults(self):
+        self.write(text_object('<s24><s,,I>A<s,,>B<s>C').replace('B=0','B=1'))
+        convert(self.src, self.out, frames=[1])
+        runs = Presentation(self.out).slides[0].shapes[0].text_frame.paragraphs[0].runs
+        self.assertEqual([r.text for r in runs], ['A','BC'])
+        self.assertFalse(runs[0].font.bold)
+        self.assertTrue(runs[0].font.italic)
+        self.assertTrue(runs[1].font.bold)
+        self.assertEqual(runs[0].font.size, runs[1].font.size)
 
 
     def test_exo_rgb_color(self):
@@ -338,7 +379,7 @@ class ConversionTests(unittest.TestCase):
                 self.assertEqual(shape._element.spPr.xfrm.get('flipH'), '1')
                 self.assertEqual(shape._element.spPr.xfrm.get('flipV'), '1')
                 self.assertEqual((shape.crop_left,shape.crop_right), ((.3,.1) if i==0 else (.1,.3)))
-                self.assertEqual(report.slides[0]['objects'][0]['left_px'], 760 if i==0 else 800)
+                self.assertEqual(report.slides[0]['objects'][0]['left_px'], 800)
             else:
                 self.assertIsNone(shape._element.spPr.xfrm.get('flipH'))
                 self.assertIsNone(shape._element.spPr.xfrm.get('flipV'))
@@ -352,6 +393,40 @@ class ConversionTests(unittest.TestCase):
             self.write(self.effect_image([effect]))
             with self.assertRaises(ConversionError):
                 convert(self.src, self.folder/f'invalid-effect-{i}.pptx', frames=[1])
+
+    def test_flip_preserves_crop_center_with_vertical_crop_and_rotation(self):
+        # Positions measured from ExEdit 0.92's actual filtered frames.
+        crop = '_name=クリッピング\n左=30\n右=10\n上=10\n下=20\n中心の位置を変更=0'
+        flip = '_name=反転\n左右反転=1\n上下反転=1'
+        for i, effects in enumerate(([crop, flip], [flip, crop])):
+            self.write(self.effect_image(effects, rotation=90))
+            report = convert(self.src, self.folder/f'center-{i}.pptx', frames=[1])
+            item = report.slides[0]['objects'][0]
+            self.assertEqual((item['left_px'], item['top_px'], item['width_px'], item['height_px']),
+                             (790, 400, 120, 60))
+
+    def test_second_crop_after_flip_matches_native_position(self):
+        self.write(self.effect_image([
+            '_name=クリッピング\n左=30\n右=10\n上=10\n下=20\n中心の位置を変更=0',
+            '_name=反転\n左右反転=1\n上下反転=1',
+            '_name=クリッピング\n左=5\n右=10\n上=10\n下=0\n中心の位置を変更=0',
+        ]))
+        report = convert(self.src, self.out, frames=[1])
+        item = report.slides[0]['objects'][0]
+        self.assertEqual((item['left_px'], item['top_px'], item['width_px'], item['height_px']),
+                         (810, 390, 90, 40))
+        self.assertEqual(item['crop'], [.4, 1/6, .15, .5])
+
+    def test_rectangle_aspect_uses_integer_source_pixels(self):
+        for i, (aspect, dimensions) in enumerate([(-33, (301.5, 201)), (33, (201, 301.5)),
+                                                 (-50, (301.5, 150)), (50, (150, 301.5))]):
+            self.write(figure_object(size=201, aspect=aspect).replace('回転=30', '回転=0'))
+            report = convert(self.src, self.folder/f'aspect-{i}.pptx', frames=[1])
+            self.assertFalse(report.warnings)
+            shape = Presentation(report.output).slides[0].shapes[0]
+            unit = Presentation(report.output).slide_width / 1280
+            self.assertAlmostEqual(shape.width / unit, dimensions[0], places=3)
+            self.assertAlmostEqual(shape.height / unit, dimensions[1], places=3)
 
     def test_text_crop_does_not_rasterize_or_silently_disappear(self):
         self.write(text_object('編集可能')+'[0.2]\n_name=クリッピング\n左=5\n')
