@@ -1,6 +1,6 @@
 # AviUtlIntervalPngExport
 
-[最新版をダウンロード](https://github.com/GGAkyo/AviUtlIntervalPngExport/releases/latest)
+[最新版をダウンロード](https://github.com/Sonikiwa/AviUtlIntervalPngExport/releases/latest)
 
 AviUtlの出力補助ツール集です。一定間隔のPNG出力に加え、AviUtl 1.xのシーンを**編集可能なPowerPoint（PPTX）**へ変換するツールを収録しています。
 
@@ -24,7 +24,7 @@ AviUtlを終了してから、対応する版の2ファイルをコピーしま�
 
 ## 編集可能なPPTXに変換する（AviUtl 1.x）
 
-[EditablePptxExport.zipをダウンロード](https://github.com/GGAkyo/AviUtlIntervalPngExport/releases/latest/download/EditablePptxExport.zip)
+[EditablePptxExport.zipをダウンロード](https://github.com/Sonikiwa/AviUtlIntervalPngExport/releases/latest/download/EditablePptxExport.zip)
 
 画像をスライドに貼り付けるだけの変換ではありません。文字はテキストボックス、静止画像は個別の画像、対応する背景・図形はPowerPointの図形として作ります。生成後に文字のコピー・検索・編集ができます。
 

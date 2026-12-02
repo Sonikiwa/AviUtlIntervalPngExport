@@ -396,6 +396,6 @@ EXOの書式を読み取る独自実装です。外部のソースコードは�
 
 ## 配布・ライセンス
 
-[編集可能PPTX版をダウンロード](https://github.com/GGAkyo/AviUtlIntervalPngExport/releases/latest/download/EditablePptxExport.zip)。PNGを貼り付けるAviUtlExportSlidesは不要になったため公開一覧から撤去しました。この変換器はEXOの文字・画像・対応図形をPowerPointの要素として作ります。
+[編集可能PPTX版をダウンロード](https://github.com/Sonikiwa/AviUtlIntervalPngExport/releases/latest/download/EditablePptxExport.zip)。PNGを貼り付けるAviUtlExportSlidesは不要になったため公開一覧から撤去しました。この変換器はEXOの文字・画像・対応図形をPowerPointの要素として作ります。
 
 自作コードはリポジトリのMITライセンスで提供します。AviUtl SDKの著作権表示は `plugin/sdk/LICENSE.txt`、Python依存ライブラリのライセンスは各配布元を参照してください。依存ライブラリ・Python自体はZIPに含めず、setup.cmdで取得します。
